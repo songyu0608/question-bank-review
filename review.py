@@ -10,7 +10,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
-BANK = re.compile(r"exams/[a-zA-Z0-9_.-]+/questions\.json\Z")
+BANK = re.compile(r"exams/[^/\x00]+/questions\.json\Z")
 REF = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}\Z")
 MAX_BANK = 12_000_000
 JOIN_SQL = """
@@ -38,6 +38,13 @@ def git(repo, *args, missing=False):
 def revision(repo, ref):
     if not isinstance(ref, str) or not REF.fullmatch(ref):
         raise ValueError("로컬 브랜치 이름 또는 커밋 SHA를 입력해 주세요.")
+    # A short name can resolve to a tag even when a local branch has the same name.
+    if not ref.startswith("refs/"):
+        candidates = [f"refs/{kind}/{ref}" for kind in ("heads", "tags", "remotes")]
+        found = git(repo, "for-each-ref", "--format=%(refname)", "--", *candidates).splitlines()
+        matches = [name for name in candidates if name.encode() in found]
+        if len(matches) > 1:
+            raise ValueError(f"이름이 겹칩니다. {', '.join(matches)} 중 하나를 입력해 주세요.")
     return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
 def bank_paths(repo, sha):
@@ -104,14 +111,17 @@ def changed_rows(before, after):
                     notes.append("정답 표기 또는 내용 변경")
                 if [n for n, _ in bs] != [n for n, _ in ass]:
                     notes.append("정답 번호 이동")
-                if bo != ao and Counter(bo) == Counter(ao):
-                    notes.append("보기 순서 변경")
-                elif bo != ao:
-                    common = set(bo) & set(ao)
-                    old_shared, new_shared = ([t for t in v if t in common] for v in (bo, ao))
-                    notes.append("보기 문구 변경")
-                    if Counter(old_shared) == Counter(new_shared) and old_shared != new_shared:
-                        notes.append("공통 보기 순서 변경")
+                if bo != ao:
+                    old_counts, new_counts = Counter(bo), Counter(ao)
+                    if old_counts == new_counts:
+                        notes.append("보기 순서 변경")
+                    else:
+                        notes.append("보기 문구 변경")
+                        # Exclude only texts whose multiplicity changed.
+                        common = {t for t, n in old_counts.items() if new_counts[t] == n}
+                        old_shared, new_shared = ([t for t in v if t in common] for v in (bo, ao))
+                        if old_shared != new_shared:
+                            notes.append("공통 보기 순서 변경")
                 if not notes:
                     notes.append("문항·해설·설정 등 기타 변경")
             warnings = {"ID 삭제", "정답 표기 또는 내용 변경", "정답 번호 이동", "보기 순서 변경", "공통 보기 순서 변경"}
