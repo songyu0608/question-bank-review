@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>문제은행 변경 검수</title>
+<style>
+:root{font:16px system-ui;color:#172238;background:#f4f6fa}body{max-width:72rem;padding:1.5rem;margin:auto}h1{margin:.3rem 0}.sub{color:#465671}form,.card,#summary{background:white;border:1px solid #d6deea;border-radius:.85rem;padding:1rem;margin:1rem 0}.form,.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem}label{display:grid;gap:.3rem;font-weight:600}input,select,button{font:inherit;padding:.55rem .65rem;border:1px solid #94a3b8;border-radius:.45rem;min-width:0}button{background:#243786;color:white;font-weight:650;cursor:pointer}button:disabled{opacity:.65}h2,h3,p{margin:.5rem 0}.muted{color:#526074}.warning{display:inline-block;background:#fff0d2;color:#723b00;padding:.2rem .45rem;border-radius:.35rem}.good{color:#14583d}li{margin:.3rem 0;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}section{background:#f5f7fb;padding:.7rem;border-radius:.5rem;min-width:0}[hidden]{display:none!important}.check{display:flex;align-items:center;gap:.35rem;margin:.8rem 0}.before{border-left:3px solid #b54e36}.after{border-left:3px solid #24735c}small{overflow-wrap:anywhere}.rule{font-size:.9rem;color:#4c5c74}@media(max-width:690px){body{padding:1rem}.form,.pair{grid-template-columns:1fr}}
+</style>
+<header>
+<h1>문제은행 변경 검수</h1>
+<p class="sub">병합 전 달라진 문항을 확인하세요. 저장소는 읽기만 하며 원본 데이터는 로컬을 벗어나지 않습니다.</p>
+</header>
+<form id="review">
+<div class="form">
+<label>기준 브랜치<input name="base" value="main" required autocomplete="off"></label>
+<label>비교할 PR 브랜치<input name="head" placeholder="예: review/answer-options" required autocomplete="off"></label>
+<label>문제은행 경로 (선택)<input name="path" placeholder="exams/aws-aib-c01-ja/questions.json"></label>
+<label>비교 방식<select name="mode"><option value="merge-base">PR 변경만: 공통 조상 → 비교 브랜치</option><option value="direct">두 스냅샷을 직접 비교: 기준 → 비교 브랜치</option></select></label>
+</div>
+<p><button type="submit">비교하기</button></p>
+</form>
+<div id="summary" role="status" aria-live="polite">비교할 브랜치를 입력하세요.</div>
+<label class="check" hidden id="filterbox"><input type="checkbox" id="only"> 주의 항목만 보기</label>
+<main id="reports"></main>
+<script>
+const form=document.querySelector('#review'), out=document.querySelector('#reports'), summary=document.querySelector('#summary');
+const only=document.querySelector('#only'), filterbox=document.querySelector('#filterbox'), button=form.querySelector('button');
+let records=[];
+function el(tag,text,css){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(css)n.className=css;return n}
+function side(title,q,cls){
+  const s=el('section',undefined,cls);s.append(el('h3',title));
+  if(!q){s.append(el('p','이 버전에 문항 없음','muted'));return s}
+  s.append(el('p',q.stem??''));
+  const list=el('ol');
+  q.options.forEach(o=>{const item=el('li',o.text);if(o.correct)item.append(el('strong',' (정답)','good'));list.append(item)});
+  s.append(list);
+  const detail=el('details');detail.append(el('summary','해설·설정 등 전체 필드'),el('pre',JSON.stringify(q,null,2)));s.append(detail);
+  return s;
+}
+function render(){
+  out.replaceChildren();
+  for(const r of records){
+    if(only.checked&&!r.warning)continue;
+    const card=el('article',undefined,'card');card.append(el('h2',r.id),el('small',r.file,'muted'));
+    const p=el('p');p.append(el('span',r.labels.join(' · '),r.warning?'warning':'muted'));card.append(p);
+    const pair=el('div',undefined,'pair');pair.append(side('변경 전',r.before,'before'),side('변경 후',r.after,'after'));card.append(pair);out.append(card);
+  }
+  if(!out.childElementCount)out.append(el('p',only.checked?'표시할 주의 항목이 없습니다.':'표시할 문항 변경이 없습니다.','muted'));
+}
+only.addEventListener('change',render);
+form.addEventListener('submit',async e=>{
+ e.preventDefault();out.replaceChildren();filterbox.hidden=true;records=[];button.disabled=true;summary.textContent='로컬 Git에서 변경을 읽는 중…';
+ try{
+  const resp=await fetch('/api/comparisons',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+  const data=await resp.json();
+  if(!resp.ok)throw new Error(data.error||'비교를 완료하지 못했어요.');
+  records=data.changes;
+  summary.replaceChildren(el('strong',`문제은행 ${data.files}개 · 변경 ${records.length}건 · 주의 ${data.warnings}건`),el('p',`${data.comparedFrom.slice(0,12)} → ${data.head.slice(0,12)} (${data.mode==='merge-base'?'PR 공통 조상':'직접 비교'})`,'muted'));
+  if(data.skipped.length){summary.append(el('p','일부 파일을 검사하지 못했습니다. 문제가 없다는 뜻이 아닙니다.','warning'));for(const f of data.skipped)summary.append(el('p',f.file+' — '+f.reason));}
+  filterbox.hidden=records.length===0;render();
+ }catch(err){summary.textContent=err.message}
+ finally{button.disabled=false}
+});
+</script>
+</html>
