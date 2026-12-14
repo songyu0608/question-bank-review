@@ -55,9 +55,19 @@ form.addEventListener('submit',async e=>{
   const data=await resp.json();
   if(!resp.ok)throw new Error(data.error||'비교를 완료하지 못했어요.');
   records=data.changes;
-  summary.replaceChildren(el('strong',`문제은행 ${data.files}개 · 변경 ${records.length}건 · 주의 ${data.warnings}건`),el('p',`${data.comparedFrom.slice(0,12)} → ${data.head.slice(0,12)} (${data.mode==='merge-base'?'PR 공통 조상':'직접 비교'})`,'muted'));
-  if(data.skipped.length){summary.append(el('p','일부 파일을 검사하지 못했습니다. 문제가 없다는 뜻이 아닙니다.','warning'));for(const f of data.skipped)summary.append(el('p',f.file+' — '+f.reason));}
-  filterbox.hidden=records.length===0;render();
+  const skipped=data.skipped.length, checked=data.files-skipped;
+  const total=checked?`검사 완료 ${checked}개 · 변경 ${records.length}건 · 주의 ${data.warnings}건`:
+    (skipped?'검사 완료 0개':'비교 대상 없음');
+  summary.replaceChildren(el('strong',total),el('p',`${data.comparedFrom.slice(0,12)} → ${data.head.slice(0,12)} (${data.mode==='merge-base'?'PR 공통 조상':'직접 비교'})`,'muted'));
+  if(data.excluded)summary.append(el('p',`비교 제외 ${data.excluded}개 · exams/<시험>/questions.json 경로만 지원합니다.`,'warning'));
+  if(!data.files&&!data.excluded)summary.append(el('p','두 버전에서 변경된 exams/<시험>/questions.json 파일이 없습니다.','muted'));
+  if(skipped){
+    const scope=checked?'검사 완료한 파일만 집계했습니다.':'변경 여부를 확인할 수 없습니다.';
+    summary.append(el('p',`검사 불가 ${skipped}개 · ${scope}`,'warning'));
+    for(const f of data.skipped)summary.append(el('p',f.file+' — '+f.reason));
+  }
+  filterbox.hidden=records.length===0;
+  if(records.length)render();
  }catch(err){summary.textContent=err.message}
  finally{button.disabled=false}
 });

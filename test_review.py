@@ -5,8 +5,8 @@ import threading
 import unittest
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError
-from review import compare,decode_bank,handler,ThreadingHTTPServer
-from demo import make_demo,run,BANK
+from review import changed_rows, compare, decode_bank, handler, ThreadingHTTPServer
+from demo import BANK, make_demo, q, run
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -36,6 +36,107 @@ class Tests(unittest.TestCase):
         run(self.repo,"add",BANK)
         run(self.repo,"commit","-m","base tip moved")
         self.assertNotEqual(compare(self.repo,"main","demo-review")["comparedFrom"],compare(self.repo,"main","demo-review",mode="direct")["comparedFrom"])
+
+    def test_unicode_bank_auto_and_explicit_path(self):
+        path = "exams/한글 시험/questions.json"
+        file = self.repo / path
+        file.parent.mkdir()
+
+        def save(correct):
+            file.write_text(json.dumps([q("one", ["A", "B"], [correct])]), encoding="utf-8")
+            run(self.repo, "add", path)
+            run(self.repo, "commit", "-m", "synthetic answer")
+
+        save(0)
+        run(self.repo, "switch", "-c", "answer-edit")
+        save(1)
+        for requested in ("", path):
+            with self.subTest(path=requested):
+                result = compare(self.repo, "main", "answer-edit", requested)
+                self.assertEqual((result["files"], result["warnings"]), (1, 1))
+                self.assertEqual(result["changes"][0]["file"], path)
+                self.assertIn("정답 번호 이동", result["changes"][0]["labels"])
+
+    def test_ambiguous_name_requires_explicit_ref(self):
+        run(self.repo, "tag", "demo-review", "main")
+        run(self.repo, "config", "core.warnAmbiguousRefs", "false")
+        for ref, warnings in (("refs/heads/demo-review", 3), ("refs/tags/demo-review", 0)):
+            result = compare(self.repo, "main", ref, BANK)
+            self.assertEqual(result["head"], run(self.repo, "rev-parse", ref).strip())
+            self.assertEqual(result["warnings"], warnings)
+        with self.assertRaisesRegex(ValueError, "refs/heads/demo-review"):
+            compare(self.repo, "main", "demo-review")
+
+    def test_shared_order_when_duplicate_count_changes(self):
+        before = {"one": q("one", "ABCDE", [0])}
+        for texts, reordered in (("ACBDD", True), ("ABCDD", False)):
+            with self.subTest(texts=texts):
+                after = {"one": q("one", texts, [0])}
+                row, = changed_rows(before, after)
+                self.assertIn("보기 문구 변경", row["labels"])
+                self.assertEqual("공통 보기 순서 변경" in row["labels"], reordered)
+                self.assertEqual(row["warning"], reordered)
+
+    def test_order_with_edits_and_duplicates(self):
+        for old, new, order in [
+            ("ABCD", "ACBB", "공통 보기 순서 변경"),  # Every B is now after C.
+            ("ABBCD", "ACBXD", "공통 보기 순서 변경"),
+            ("ABBC", "ACCB", "공통 보기 순서 변경"),
+            ("ABCD", "ACXD", "보기 순서 확인 필요"),
+            ("ABCD", "AXYZ", "보기 순서 확인 필요"),
+            ("ABCD", "AXCD", None),
+            ("ABCD", "ABBD", None),
+            ("ABCD", "ABBCCD", None),
+            ("ABBBCC", "ABCCCC", None),
+        ]:
+            with self.subTest(old=old, new=new):
+                row, = changed_rows({"q": q("q", old, [0])}, {"q": q("q", new, [0])})
+                self.assertEqual(row["labels"], ["보기 문구 변경"] + ([order] if order else []))
+                self.assertEqual(row["warning"], bool(order))
+
+    def test_large_duplicate_alignment_is_flagged_for_review(self):
+        before = {"q": q("q", "AB" * 300, [0])}
+        after = {"q": q("q", "AC" + "AB" * 301, [0])}
+        row, = changed_rows(before, after)
+        self.assertIn("보기 순서 확인 필요", row["labels"])
+        self.assertTrue(row["warning"])
+
+    def test_multiple_answers_by_text_count_and_position(self):
+        for old, new, left, right, labels in [
+            ("ABCD", "CBAD", [0, 2], [0, 2], ["보기 순서 변경"]),
+            ("ABCD", "BCAD", [0, 2], [1, 2], ["정답 번호 이동", "보기 순서 변경"]),
+            ("ABBC", "ABBC", [1], [2], ["정답 번호 이동"]),
+            ("ABCD", "ABCD", [0, 2], [0], ["정답 표기 또는 내용 변경", "정답 개수 변경"]),
+            ("ABCD", "ABCD", [0], [0, 2], ["정답 표기 또는 내용 변경", "정답 개수 변경"]),
+            ("ABC", "ABC", [0, 2], [1], ["정답 표기 또는 내용 변경", "정답 개수 변경", "정답 번호 이동"]),
+            ("AABB", "AABB", [0, 1, 2], [0, 2, 3], ["정답 표기 또는 내용 변경", "정답 번호 이동"]),
+        ]:
+            with self.subTest(old=old, new=new):
+                row, = changed_rows({"q": q("q", old, left)}, {"q": q("q", new, right)})
+                self.assertEqual(row["labels"], labels)
+                self.assertTrue(row["warning"])
+
+    def test_excluded_skipped_and_checked_zero(self):
+        run(self.repo, "switch", "-c", "coverage")
+        nested = "exams/demo-qa/sub/questions.json"
+        invalid = "exams/invalid/questions.json"
+        for path, content, counts in [
+            (nested, "[]", (0, 1, 0)),
+            (invalid, "{}", (1, 1, 1)),
+            (BANK, (self.repo / BANK).read_text(encoding="utf-8") + "\n", (2, 1, 1)),
+        ]:
+            file = self.repo / path
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(content, encoding="utf-8")
+            run(self.repo, "add", path)
+            run(self.repo, "commit", "-m", "synthetic coverage")
+            d = compare(self.repo, "main", "coverage")
+            self.assertEqual((d["files"], d["excluded"], len(d["skipped"])), counts)
+            self.assertEqual(d["changes"], [])
+        self.assertEqual(d["skipped"][0]["file"], invalid)
+        self.assertEqual(compare(self.repo, "main", "coverage", BANK)["excluded"], 0)
+        with self.assertRaisesRegex(ValueError, "비교 제외"):
+            compare(self.repo, "main", "coverage", nested)
 
     def test_reject_unknown_ref_and_path(self):
         with self.assertRaises(ValueError): compare(self.repo,"main","--help")

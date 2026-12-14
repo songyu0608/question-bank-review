@@ -10,7 +10,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
-BANK = re.compile(r"exams/[a-zA-Z0-9_.-]+/questions\.json\Z")
+BANK = re.compile(r"exams/[^/\x00]+/questions\.json\Z")
 REF = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}\Z")
 MAX_BANK = 12_000_000
 JOIN_SQL = """
@@ -38,6 +38,13 @@ def git(repo, *args, missing=False):
 def revision(repo, ref):
     if not isinstance(ref, str) or not REF.fullmatch(ref):
         raise ValueError("로컬 브랜치 이름 또는 커밋 SHA를 입력해 주세요.")
+    # A short name can resolve to a tag even when a local branch has the same name.
+    if not ref.startswith("refs/"):
+        candidates = [f"refs/{kind}/{ref}" for kind in ("heads", "tags", "remotes")]
+        found = git(repo, "for-each-ref", "--format=%(refname)", "--", *candidates).splitlines()
+        matches = [name for name in candidates if name.encode() in found]
+        if len(matches) > 1:
+            raise ValueError(f"이름이 겹칩니다. {', '.join(matches)} 중 하나를 입력해 주세요.")
     return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
 def bank_paths(repo, sha):
@@ -81,6 +88,31 @@ def normalized(s):
 def selected(q):
     return [(i + 1, normalized(o["text"])) for i, o in enumerate(q["options"]) if o["correct"]]
 
+def edited_order(before, after, old_counts, new_counts):
+    # A single replacement can leave every shared occurrence in place.
+    if len(before) == len(after) and sum(x != y for x, y in zip(before, after)) == 1:
+        return None
+    shared = old_counts & new_counts
+    stable = {t for t in shared if old_counts[t] == new_counts[t]}
+    if [t for t in before if t in stable] != [t for t in after if t in stable]:
+        return "공통 보기 순서 변경"
+    if len(stable) != len(shared):
+        # Can all shared copies occur in order? Bound the LCS work for large banks.
+        left, right = ([t for t in seq if t in shared] for seq in (before, after))
+        if len(left) * len(right) > 250_000:
+            return "보기 순서 확인 필요"
+        lengths = [0] * (len(right) + 1)
+        for x in left:
+            previous, lengths = lengths, [0]
+            for j, y in enumerate(right):
+                lengths.append(previous[j] + 1 if x == y else max(previous[j + 1], lengths[-1]))
+        if lengths[-1] < shared.total():
+            return "공통 보기 순서 변경"
+    # Pure insertions, deletions and count changes need no further warning.
+    if old_counts.keys() != new_counts.keys() and shared.total() < min(len(before), len(after)):
+        return "보기 순서 확인 필요"
+    return None
+
 def changed_rows(before, after):
     conn = sqlite3.connect(":memory:")
     try:
@@ -102,19 +134,24 @@ def changed_rows(before, after):
                 bs, ass = selected(b), selected(a)
                 if Counter(x for _, x in bs) != Counter(x for _, x in ass):
                     notes.append("정답 표기 또는 내용 변경")
-                if [n for n, _ in bs] != [n for n, _ in ass]:
+                old_numbers, new_numbers = ({n for n, _ in answers} for answers in (bs, ass))
+                if len(old_numbers) != len(new_numbers):
+                    notes.append("정답 개수 변경")
+                if old_numbers - new_numbers and new_numbers - old_numbers:
                     notes.append("정답 번호 이동")
-                if bo != ao and Counter(bo) == Counter(ao):
-                    notes.append("보기 순서 변경")
-                elif bo != ao:
-                    common = set(bo) & set(ao)
-                    old_shared, new_shared = ([t for t in v if t in common] for v in (bo, ao))
-                    notes.append("보기 문구 변경")
-                    if Counter(old_shared) == Counter(new_shared) and old_shared != new_shared:
-                        notes.append("공통 보기 순서 변경")
+                if bo != ao:
+                    old_counts, new_counts = Counter(bo), Counter(ao)
+                    if old_counts == new_counts:
+                        notes.append("보기 순서 변경")
+                    else:
+                        notes.append("보기 문구 변경")
+                        order = edited_order(bo, ao, old_counts, new_counts)
+                        if order:
+                            notes.append(order)
                 if not notes:
                     notes.append("문항·해설·설정 등 기타 변경")
-            warnings = {"ID 삭제", "정답 표기 또는 내용 변경", "정답 번호 이동", "보기 순서 변경", "공통 보기 순서 변경"}
+            warnings = {"ID 삭제", "정답 표기 또는 내용 변경", "정답 개수 변경", "정답 번호 이동", "보기 순서 변경",
+                        "공통 보기 순서 변경", "보기 순서 확인 필요"}
             yield {"id": qid, "labels": notes, "warning": bool(warnings.intersection(notes)), "before": b, "after": a}
     finally:
         conn.close()
@@ -126,13 +163,18 @@ def compare(repo, base, head, path="", mode="merge-base"):
     start = git(repo, "merge-base", a, b).decode().strip() if mode == "merge-base" else a
     old, new = bank_paths(repo, start), bank_paths(repo, b)
     all_paths = old | new
-    if path and (not isinstance(path, str) or path not in all_paths):
+    excluded = 0
+    if path and (not isinstance(path, str) or not BANK.fullmatch(path)):
+        raise ValueError("비교 제외 경로입니다. exams/<시험>/questions.json 경로만 지원합니다.")
+    if path and path not in all_paths:
         raise ValueError("지정된 두 버전에 없는 문제은행 경로입니다.")
     if path:
         paths = [path]
     else:
         names = git(repo, "diff", "--name-only", "--no-renames", "-z", start, b, "--", "exams")
-        paths = sorted(all_paths.intersection(names.decode("utf-8").split("\x00")))
+        changed = {p for p in names.decode("utf-8").split("\x00") if p.endswith("/questions.json")}
+        paths = sorted(all_paths & changed)
+        excluded = len(changed - all_paths)
     reports, skipped = [], []
     for name in paths:
         try:
@@ -142,7 +184,7 @@ def compare(repo, base, head, path="", mode="merge-base"):
         except ValueError as e:
             skipped.append({"file": name, "reason": str(e)})
     return {"base": a, "comparedFrom": start, "head": b, "files": len(paths), "changes": reports,
-            "warnings": sum(r["warning"] for r in reports), "skipped": skipped, "mode": mode}
+            "warnings": sum(r["warning"] for r in reports), "skipped": skipped, "excluded": excluded, "mode": mode}
 
 def handler(repo):
     class Handler(BaseHTTPRequestHandler):
