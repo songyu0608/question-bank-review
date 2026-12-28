@@ -3,10 +3,13 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError
 from review import changed_rows, compare, decode_bank, handler, ThreadingHTTPServer
 from demo import BANK, make_demo, q, run
+
+DEEP_JSON = b"[" * 50_000 + b"]" * 50_000
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -146,6 +149,35 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"중복 문항"):
             decode_bank(b'[{"id":"x","options":[{"text":"x","correct":true}]},{"id":"x"}]')
 
+    def test_deep_json_is_a_validation_error(self):
+        with self.assertRaisesRegex(ValueError, "JSON 중첩"):
+            decode_bank(DEEP_JSON)
+
+    def test_deep_bank_does_not_hide_other_changes(self):
+        run(self.repo, "switch", "demo-review")
+        path = "exams/aaa/questions.json"
+        file = self.repo / path
+        file.parent.mkdir()
+        file.write_bytes(DEEP_JSON)
+        run(self.repo, "add", path)
+        run(self.repo, "commit", "-m", "synthetic nested array")
+        result = compare(self.repo, "main", "demo-review")
+        self.assertEqual(result["files"], 2)
+        skipped, = result["skipped"]
+        self.assertEqual(skipped["file"], path)
+        self.assertIn("JSON 중첩", skipped["reason"])
+        self.assertEqual((len(result["changes"]), result["warnings"]), (5, 3))
+        self.assertEqual({row["file"] for row in result["changes"]}, {BANK})
+
+    def test_bank_encoding_depth_error_is_skipped(self):
+        # The encoder can reach its limit before the decoder on the same data.
+        with patch("review.json.dumps", side_effect=RecursionError):
+            result = compare(self.repo, "main", "demo-review")
+        self.assertEqual(result["changes"], [])
+        skipped, = result["skipped"]
+        self.assertEqual(skipped["file"], BANK)
+        self.assertIn("JSON 중첩", skipped["reason"])
+
     def test_same_refs_empty(self):
         self.assertEqual(compare(self.repo,"main","main")["changes"],[])
 
@@ -159,6 +191,12 @@ class Tests(unittest.TestCase):
                     self.assertIn("문제은행 변경 검수",p.read().decode())
                 req=Request(url+"/api/comparisons",data=b'{"base":"main","head":"demo-review"}',
                             headers={"Content-Type":"application/json"})
+                with patch("review.json.loads", side_effect=RecursionError):
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(req, timeout=5)
+                with error.exception as response:
+                    self.assertEqual(response.code, 422)
+                    self.assertIn("JSON 중첩", json.load(response)["error"])
                 with urlopen(req,timeout=5) as p: self.assertEqual(json.load(p)["warnings"],3)
                 req.add_header("Origin","https://external.example")
                 with self.assertRaises(HTTPError) as e: urlopen(req,timeout=5)

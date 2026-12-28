@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 BANK = re.compile(r"exams/[^/\x00]+/questions\.json\Z")
 REF = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}\Z")
 MAX_BANK = 12_000_000
+JSON_TOO_DEEP = "JSON 중첩이 너무 깊습니다. 중첩 단계를 줄여 주세요."
 JOIN_SQL = """
 WITH ids AS (SELECT id FROM before_q UNION SELECT id FROM after_q)
 SELECT ids.id, b.raw, a.raw
@@ -58,9 +59,15 @@ def load_bank(repo, sha, path):
         raise ValueError(f"파일이 12MB 읽기 한도를 넘었습니다: {path}")
     return decode_bank(git(repo, "show", obj))
 
+def parse_json(raw):
+    try:
+        return json.loads(raw)
+    except RecursionError as e:
+        raise ValueError(JSON_TOO_DEEP) from e
+
 def decode_bank(raw):
     try:
-        data = json.loads(raw)
+        data = parse_json(raw)
     except (UnicodeError, json.JSONDecodeError) as e:
         raise ValueError("문제은행 JSON을 읽을 수 없습니다.") from e
     if not isinstance(data, list):
@@ -118,9 +125,13 @@ def changed_rows(before, after):
     try:
         for tab, data in (("before_q", before), ("after_q", after)):
             conn.execute(f"CREATE TABLE {tab}(id TEXT PRIMARY KEY, raw TEXT NOT NULL)")
-            conn.executemany(f"INSERT INTO {tab} VALUES (?,?)", (
-                (i, json.dumps(q, ensure_ascii=False, sort_keys=True)) for i, q in data.items()
-            ))
+            try:
+                conn.executemany(f"INSERT INTO {tab} VALUES (?,?)", (
+                    (i, json.dumps(q, ensure_ascii=False, sort_keys=True)) for i, q in data.items()
+                ))
+            except RecursionError as e:
+                # Nested metadata can decode successfully but exceed the encoder's limit.
+                raise ValueError(JSON_TOO_DEEP) from e
         for qid, l, r in conn.execute(JOIN_SQL):
             b = json.loads(l) if l else None
             a = json.loads(r) if r else None
@@ -226,7 +237,7 @@ def handler(repo):
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 1 <= length <= 4096:
                     raise ValueError("요청 크기 오류")
-                d = json.loads(self.rfile.read(length))
+                d = parse_json(self.rfile.read(length))
                 if not isinstance(d, dict) or not isinstance(d.get("path", ""), str):
                     raise ValueError("비교 요청 형식이 잘못됐습니다.")
                 result = compare(repo, d.get("base"), d.get("head"), d.get("path", ""), d.get("mode", "merge-base"))
