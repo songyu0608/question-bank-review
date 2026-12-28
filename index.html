@@ -37,13 +37,29 @@ function side(title,q,cls){
   const detail=el('details');detail.append(el('summary','해설·설정 등 전체 필드'),el('pre',JSON.stringify(q,null,2)));s.append(detail);
   return s;
 }
+function prepareCards(data){
+  const cards=[], failed=new Set();
+  for(const r of data.changes){
+    if(failed.has(r.file))continue;
+    try{
+      const card=el('article',undefined,'card');card.append(el('h2',r.id),el('small',r.file,'muted'));
+      const p=el('p');p.append(el('span',r.labels.join(' · '),r.warning?'warning':'muted'));card.append(p);
+      const pair=el('div',undefined,'pair');pair.append(side('변경 전',r.before,'before'),side('변경 후',r.after,'after'));card.append(pair);
+      cards.push({file:r.file,warning:r.warning,card});
+    }catch(err){
+      // A browser can hit its JSON formatting limit before Python does.
+      if(!(err instanceof RangeError))throw err;
+      failed.add(r.file);
+      data.skipped.push({file:r.file,reason:'JSON 중첩 또는 크기가 브라우저의 표시 한도를 넘었습니다.'});
+    }
+  }
+  // Discard earlier rows from the same file so totals never include partial results.
+  return cards.filter(r=>!failed.has(r.file));
+}
 function render(){
   out.replaceChildren();
   for(const r of records){
-    if(only.checked&&!r.warning)continue;
-    const card=el('article',undefined,'card');card.append(el('h2',r.id),el('small',r.file,'muted'));
-    const p=el('p');p.append(el('span',r.labels.join(' · '),r.warning?'warning':'muted'));card.append(p);
-    const pair=el('div',undefined,'pair');pair.append(side('변경 전',r.before,'before'),side('변경 후',r.after,'after'));card.append(pair);out.append(card);
+    if(!only.checked||r.warning)out.append(r.card);
   }
   if(!out.childElementCount)out.append(el('p',only.checked?'표시할 주의 항목이 없습니다.':'표시할 문항 변경이 없습니다.','muted'));
 }
@@ -54,9 +70,10 @@ form.addEventListener('submit',async e=>{
   const resp=await fetch('/api/comparisons',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});
   const data=await resp.json();
   if(!resp.ok)throw new Error(data.error||'비교를 완료하지 못했어요.');
-  records=data.changes;
+  records=prepareCards(data);
+  const warnings=records.filter(r=>r.warning).length;
   const skipped=data.skipped.length, checked=data.files-skipped;
-  const total=checked?`검사 완료 ${checked}개 · 변경 ${records.length}건 · 주의 ${data.warnings}건`:
+  const total=checked?`검사 완료 ${checked}개 · 변경 ${records.length}건 · 주의 ${warnings}건`:
     (skipped?'검사 완료 0개':'비교 대상 없음');
   summary.replaceChildren(el('strong',total),el('p',`${data.comparedFrom.slice(0,12)} → ${data.head.slice(0,12)} (${data.mode==='merge-base'?'PR 공통 조상':'직접 비교'})`,'muted'));
   if(data.excluded)summary.append(el('p',`비교 제외 ${data.excluded}개 · exams/<시험>/questions.json 경로만 지원합니다.`,'warning'));
